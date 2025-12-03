@@ -1,0 +1,577 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getFirestore, collection, addDoc, updateDoc, deleteDoc,
+  doc, onSnapshot, query, orderBy, serverTimestamp 
+} from 'firebase/firestore';
+import { 
+  Monitor, Tablet, Tv, Download, UserPlus, 
+  CheckCircle, Clock, Users, ArrowRight, LogOut, ShieldCheck, Wifi, WifiOff, Bell, FileText, X, Trash2, Lock, Settings, Plus, Sparkles, MessageSquare 
+} from 'lucide-react';
+
+/* =========================================
+  1. FIREBASE CONFIGURATION
+  =========================================
+*/
+const firebaseConfig = {
+  apiKey: "", // <--- PASTE FIREBASE API KEY HERE
+  authDomain: "legacy-queue.firebaseapp.com",
+  projectId: "legacy-queue",
+  storageBucket: "legacy-queue.appspot.com",
+  messagingSenderId: "123456789",
+  appId: "1:123456789:web:abcdef"
+};
+
+/* =========================================
+  2. GEMINI AI CONFIGURATION
+  =========================================
+*/
+const GEMINI_API_KEY = ""; // <--- PASTE GEMINI API KEY HERE
+
+/* =========================================
+  3. SETTINGS & LOGO
+  =========================================
+*/
+const LOGO_URL = "./64x64.jpg"; 
+const AGENT_PASSCODE = "2025"; 
+
+// --- GEMINI AI INTEGRATION ---
+const callGemini = async (prompt) => {
+  if (!GEMINI_API_KEY) return "AI Service Unavailable (Missing Key)";
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${GEMINI_API_KEY}`;
+  
+  const payload = { contents: [{ parts: [{ text: prompt }] }] };
+
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    
+    if (!response.ok) throw new Error(`AI Error: ${response.status}`);
+    const data = await response.json();
+    return data.candidates?.[0]?.content?.parts?.[0]?.text || "Could not generate response.";
+  } catch (error) {
+    console.error("Gemini API Failed", error);
+    return "AI Service currently unavailable.";
+  }
+};
+
+// --- INITIALIZE FIREBASE SAFELY ---
+let db;
+try {
+  if (firebaseConfig.apiKey) {
+    const app = initializeApp(firebaseConfig);
+    db = getFirestore(app);
+  }
+} catch (e) {
+  console.warn("Firebase config missing or invalid.");
+}
+
+// --- MOCK DATA ---
+const MOCK_CLIENTS = [
+  { id: '1', name: 'Alice Walker', service: 'In-Office Appointment', status: 'completed', agent: 'TC Ross', checkInTime: new Date(Date.now() - 1000 * 60 * 60) }, 
+  { id: '2', name: 'Robert Smith', service: 'Document Pickup', status: 'waiting', checkInTime: new Date(Date.now() - 1000 * 60 * 5) }, 
+  { id: '3', name: 'Sarah Jones', service: 'Insurance Question', status: 'in-progress', agent: 'TC Ross', checkInTime: new Date(Date.now() - 1000 * 60 * 30) },
+];
+
+const SERVICE_OPTIONS = [
+  "Tax Preparation",
+  "In-Office Appointment",
+  "Drop-off Service",
+  "Schedule Virtual Appointment",
+  "Document Pickup",
+  "Insurance",
+  "Estate Planning",
+  "Business Services",
+  "Legal Documents",
+  "General Question"
+];
+
+// --- SOUND EFFECT ---
+const playNotificationSound = () => {
+  try {
+    const audio = new Audio('https://assets.mixkit.co/active_storage/sfx/2869/2869-preview.mp3');
+    audio.volume = 0.5;
+    audio.play().catch(e => console.log("Audio play blocked"));
+  } catch (e) { }
+};
+
+// --- SHARED COMPONENTS ---
+
+const AppFooter = ({ dark = false, connected = false }) => (
+  <div className={`mt-auto py-6 text-center text-xs flex flex-col items-center gap-2 ${dark ? 'text-slate-600' : 'text-slate-400'}`}>
+    <div className="flex items-center gap-2 opacity-80 bg-black/5 px-3 py-1 rounded-full">
+      {connected ? <Wifi size={12} className="text-emerald-500" /> : <WifiOff size={12} className="text-slate-400" />}
+      <span className="font-bold uppercase tracking-wider">{connected ? "System Online" : "Demo Mode"}</span>
+    </div>
+    <div className="flex items-center gap-1 opacity-70">
+      <ShieldCheck size={12} />
+      <span>LBFG Que Secure System</span>
+    </div>
+    <p>© {new Date().getFullYear()} LegacyBridge Financial Group.</p>
+  </div>
+);
+
+const LogoDisplay = ({ size = "h-24" }) => {
+  const [error, setError] = useState(false);
+  if (error) {
+    return (
+      <div className="bg-white p-4 rounded-xl shadow-lg border-2 border-amber-500/20 inline-block mb-6 text-center">
+        <div className="text-amber-600 font-extrabold font-serif tracking-widest text-xl leading-tight">LEGACY<br/>BRIDGE</div>
+        <div className="text-[10px] text-slate-400 uppercase tracking-[0.2em] mt-1">Financial Group</div>
+      </div>
+    );
+  }
+  return (
+    <div className="bg-white p-2 rounded-full shadow-xl border-4 border-amber-500/20 inline-block mb-6 relative z-10 overflow-hidden bg-white">
+      <img src={LOGO_URL} alt="LegacyBridge Logo" className={`${size} w-auto object-contain mx-auto rounded-full`} onError={() => setError(true)} />
+    </div>
+  );
+};
+
+// --- MODALS ---
+
+const DailyReportModal = ({ clients, onClose, onExport }) => {
+  const [aiAnalysis, setAiAnalysis] = useState("");
+  const [loadingAi, setLoadingAi] = useState(false);
+
+  const totalClients = clients.length;
+  const completed = clients.filter(c => c.status === 'completed').length;
+  const serviceStats = clients.reduce((acc, curr) => { acc[curr.service] = (acc[curr.service] || 0) + 1; return acc; }, {});
+
+  let totalWait = 0, countWait = 0;
+  clients.forEach(c => {
+    const endTime = c.completedTime ? c.completedTime.toDate() : new Date();
+    const waitMins = Math.floor((endTime - c.checkInTime) / 60000);
+    if(waitMins > 0) { totalWait += waitMins; countWait++; }
+  });
+  const avgWait = countWait > 0 ? Math.floor(totalWait / countWait) : 0;
+
+  const handleAnalyze = async () => {
+    setLoadingAi(true);
+    const dataSummary = `
+      Total Clients: ${totalClients}. 
+      Completed: ${completed}. 
+      Avg Wait: ${avgWait} mins.
+      Service Breakdown: ${JSON.stringify(serviceStats)}.
+    `;
+    const prompt = `Act as an office manager for LegacyBridge Financial Group. Analyze this daily queue data: ${dataSummary}. Write a short, professional executive summary (3-4 sentences) highlighting key trends, busy services, and any potential bottlenecks. Use professional tone.`;
+    
+    const analysis = await callGemini(prompt);
+    setAiAnalysis(analysis);
+    setLoadingAi(false);
+  };
+
+  return (
+    <div className="fixed inset-0 bg-slate-900/80 backdrop-blur-sm flex items-center justify-center z-50 p-4">
+      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-3xl max-h-[90vh] flex flex-col animate-in zoom-in-95 duration-200">
+        <div className="p-6 border-b flex justify-between items-center bg-slate-50 rounded-t-2xl">
+          <div>
+            <h2 className="text-2xl font-bold text-slate-800 flex items-center gap-2"><FileText className="text-amber-500" /> Daily Report</h2>
+            <p className="text-slate-500 text-sm">{new Date().toLocaleDateString(undefined, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}</p>
+          </div>
+          <button onClick={onClose} className="p-2 hover:bg-slate-200 rounded-full transition-colors"><X size={24} className="text-slate-500" /></button>
+        </div>
+
+        <div className="p-6 overflow-y-auto">
+          {/* AI Section */}
+          <div className="mb-8 bg-indigo-50 border border-indigo-100 rounded-xl p-5">
+            <div className="flex justify-between items-start mb-3">
+              <h3 className="font-bold text-indigo-900 flex items-center gap-2"><Sparkles size={18} className="text-indigo-600"/> AI Performance Analysis</h3>
+              {!aiAnalysis && !loadingAi && (
+                <button onClick={handleAnalyze} className="text-xs bg-indigo-600 text-white px-3 py-1.5 rounded-full hover:bg-indigo-700 transition-colors font-bold">
+                  Generate Analysis
+                </button>
+              )}
+            </div>
+            {loadingAi && <p className="text-indigo-400 text-sm animate-pulse">Consulting AI model...</p>}
+            {aiAnalysis && <p className="text-indigo-800 text-sm leading-relaxed">{aiAnalysis}</p>}
+            {!aiAnalysis && !loadingAi && <p className="text-indigo-400 text-sm italic">Click generate to get an AI summary of today's traffic.</p>}
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-8">
+            <div className="bg-blue-50 p-4 rounded-xl border border-blue-100">
+              <div className="text-blue-600 text-xs font-bold uppercase tracking-wider mb-1">Total Traffic</div>
+              <div className="text-3xl font-extrabold text-slate-800">{totalClients} <span className="text-sm font-normal text-slate-500">clients</span></div>
+            </div>
+            <div className="bg-emerald-50 p-4 rounded-xl border border-emerald-100">
+              <div className="text-emerald-600 text-xs font-bold uppercase tracking-wider mb-1">Completed</div>
+              <div className="text-3xl font-extrabold text-slate-800">{completed} <span className="text-sm font-normal text-slate-500">served</span></div>
+            </div>
+            <div className="bg-amber-50 p-4 rounded-xl border border-amber-100">
+              <div className="text-amber-600 text-xs font-bold uppercase tracking-wider mb-1">Avg Wait Time</div>
+              <div className="text-3xl font-extrabold text-slate-800">{avgWait} <span className="text-sm font-normal text-slate-500">mins</span></div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
+            <div className="lg:col-span-1">
+              <h3 className="font-bold text-slate-700 mb-3 border-b pb-2">Service Breakdown</h3>
+              <div className="space-y-2">
+                {Object.entries(serviceStats).map(([service, count]) => (
+                  <div key={service} className="flex justify-between text-sm">
+                    <span className="text-slate-600">{service}</span>
+                    <span className="font-bold bg-slate-100 px-2 rounded-full">{count}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+            <div className="lg:col-span-2">
+              <h3 className="font-bold text-slate-700 mb-3 border-b pb-2">Detailed Log</h3>
+              <div className="space-y-2 max-h-60 overflow-y-auto">
+                {clients.length === 0 && <p className="text-slate-400 italic text-sm">No clients yet today.</p>}
+                {clients.map(client => (
+                  <div key={client.id} className="flex justify-between items-center text-sm p-2 hover:bg-slate-50 rounded border border-transparent hover:border-slate-100">
+                    <div>
+                      <span className="font-bold text-slate-800">{client.name}</span>
+                      <span className="text-slate-400 mx-2">•</span>
+                      <span className="text-slate-500">{client.service}</span>
+                    </div>
+                    <div className={`px-2 py-0.5 rounded text-xs font-bold uppercase ${client.status === 'completed' ? 'bg-emerald-100 text-emerald-700' : client.status === 'in-progress' ? 'bg-blue-100 text-blue-700' : 'bg-amber-100 text-amber-700'}`}>{client.status}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+        <div className="p-6 border-t bg-slate-50 rounded-b-2xl flex justify-end gap-3">
+          <button onClick={onClose} className="px-4 py-2 text-slate-600 font-bold hover:bg-slate-200 rounded-lg transition-colors">Close</button>
+          <button onClick={onExport} className="px-4 py-2 bg-slate-900 text-white font-bold rounded-lg hover:bg-slate-800 transition-colors flex items-center gap-2"><Download size={16} /> Download CSV</button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const SettingsModal = ({ agents, onClose, onAddAgent, onDeleteAgent }) => {
+  const [newAgent, setNewAgent] = useState('');
+  const handleAdd = (e) => { e.preventDefault(); if (newAgent.trim()) { onAddAgent(newAgent.trim()); setNewAgent(''); } };
+
+  return (
+    <div className="fixed inset-0 bg-slate-900/80 backdrop-blur-sm flex items-center justify-center z-50 p-4">
+      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md animate-in zoom-in-95 duration-200">
+        <div className="p-6 border-b flex justify-between items-center bg-slate-50 rounded-t-2xl">
+          <h2 className="text-xl font-bold text-slate-800 flex items-center gap-2"><Settings className="text-slate-600" /> Team Settings</h2>
+          <button onClick={onClose}><X size={24} className="text-slate-400 hover:text-slate-600" /></button>
+        </div>
+        <div className="p-6">
+          <h3 className="text-sm font-bold text-slate-500 uppercase tracking-wider mb-3">Manage Agents</h3>
+          <form onSubmit={handleAdd} className="flex gap-2 mb-6">
+            <input className="flex-grow p-2 border border-slate-300 rounded-lg" placeholder="New Agent Name" value={newAgent} onChange={(e) => setNewAgent(e.target.value)} />
+            <button type="submit" className="bg-emerald-600 text-white p-2 rounded-lg hover:bg-emerald-700 transition-colors"><Plus size={20} /></button>
+          </form>
+          <div className="space-y-2 max-h-60 overflow-y-auto bg-slate-50 p-2 rounded-xl">
+            {agents.length === 0 && <p className="text-slate-400 text-sm text-center py-4">No agents added yet.</p>}
+            {agents.map(agent => (
+              <div key={agent.id} className="flex justify-between items-center bg-white p-3 rounded-lg shadow-sm border border-slate-100">
+                <span className="font-bold text-slate-700">{agent.name}</span>
+                <button onClick={() => onDeleteAgent(agent.id)} className="text-red-400 hover:text-red-600 transition-colors"><Trash2 size={16} /></button>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// --- AI HELP MODAL FOR KIOSK ---
+const AIHelpModal = ({ onClose, onSelectService }) => {
+  const [query, setQuery] = useState("");
+  const [response, setResponse] = useState(null);
+  const [loading, setLoading] = useState(false);
+
+  const handleAsk = async (e) => {
+    e.preventDefault();
+    if (!query.trim()) return;
+    setLoading(true);
+    
+    // Prompt Engineering for Service Selection
+    const prompt = `
+      You are a helpful receptionist at LegacyBridge Financial Group. 
+      The user says: "${query}".
+      Based on this, which ONE of the following services is the best match?
+      Options: ${SERVICE_OPTIONS.join(", ")}.
+      Return ONLY the exact name of the service from the list. If unsure, return "General Question".
+    `;
+    
+    const suggestion = await callGemini(prompt);
+    const cleanSuggestion = suggestion.trim().replace(/\.|"/g, '');
+    const finalService = SERVICE_OPTIONS.find(s => s.toLowerCase() === cleanSuggestion.toLowerCase()) || "General Question";
+    
+    setResponse(finalService);
+    setLoading(false);
+  };
+
+  return (
+    <div className="fixed inset-0 bg-slate-900/90 backdrop-blur-sm flex items-center justify-center z-50 p-4">
+      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md p-6 text-center animate-in zoom-in-95">
+        <div className="flex justify-center mb-4"><div className="bg-amber-100 p-3 rounded-full"><Sparkles className="text-amber-500" size={32}/></div></div>
+        <h3 className="text-xl font-bold text-slate-800 mb-2">Not sure what to choose?</h3>
+        <p className="text-slate-500 text-sm mb-6">Describe what you need help with, and our AI will suggest the right service.</p>
+        
+        {!response ? (
+          <form onSubmit={handleAsk}>
+            <textarea 
+              className="w-full border-2 border-slate-200 rounded-xl p-3 mb-4 focus:border-amber-500 focus:outline-none"
+              rows={3}
+              placeholder="e.g., I need to notarize a deed for my house..."
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+            <div className="flex gap-2">
+              <button type="button" onClick={onClose} className="flex-1 py-3 text-slate-500 font-bold hover:bg-slate-100 rounded-xl">Cancel</button>
+              <button type="submit" disabled={loading} className="flex-1 py-3 bg-amber-500 text-white font-bold rounded-xl hover:bg-amber-600 transition-colors">
+                {loading ? "Thinking..." : "Find Service"}
+              </button>
+            </div>
+          </form>
+        ) : (
+          <div className="animate-in fade-in slide-in-from-bottom-4">
+            <p className="text-slate-600 mb-2">We recommend:</p>
+            <div className="text-2xl font-bold text-emerald-600 mb-6 bg-emerald-50 p-4 rounded-xl border border-emerald-100">{response}</div>
+            <button 
+              onClick={() => onSelectService(response)}
+              className="w-full py-3 bg-emerald-600 text-white font-bold rounded-xl hover:bg-emerald-700 transition-colors flex items-center justify-center gap-2"
+            >
+              Select this Service <ArrowRight size={18}/>
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export default function LegacyQueueApp() {
+  const [view, setView] = useState('landing'); 
+  const [clients, setClients] = useState([]);
+  const [agents, setAgents] = useState([]); 
+  const [agentName, setAgentName] = useState('');
+  const [isConnected, setIsConnected] = useState(false);
+  const prevClientCount = useRef(0);
+
+  useEffect(() => { const savedAgent = localStorage.getItem('lbfg_agent_name'); if (savedAgent) setAgentName(savedAgent); }, []);
+  useEffect(() => {
+    const handleBeforeUnload = (e) => { if (agentName) { e.preventDefault(); e.returnValue = ''; } };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [agentName]);
+
+  useEffect(() => {
+    if (db) {
+      setIsConnected(true);
+      const q = query(collection(db, "appointments"), orderBy("checkInTime", "asc"));
+      const unsubscribeClients = onSnapshot(q, (snapshot) => {
+        const clientList = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data(), checkInTime: doc.data().checkInTime?.toDate() || new Date(), completedTime: doc.data().completedTime ? doc.data().completedTime.toDate() : null }));
+        const todayStr = new Date().toDateString();
+        const todaysClients = clientList.filter(c => c.checkInTime.toDateString() === todayStr);
+        if (todaysClients.length > prevClientCount.current) playNotificationSound();
+        prevClientCount.current = todaysClients.length;
+        setClients(todaysClients);
+      }, () => setIsConnected(false));
+      const qAgents = query(collection(db, "agents"), orderBy("name"));
+      const unsubscribeAgents = onSnapshot(qAgents, (snapshot) => { setAgents(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }))); });
+      return () => { unsubscribeClients(); unsubscribeAgents(); };
+    } else { setClients(MOCK_CLIENTS); }
+  }, []);
+
+  const handleCheckIn = async (formData) => {
+    try {
+      if (db) await addDoc(collection(db, "appointments"), { ...formData, status: 'waiting', checkInTime: serverTimestamp(), agent: null, completedTime: null });
+      else { setClients([...clients, { id: Math.random().toString(), ...formData, status: 'waiting', checkInTime: new Date() }]); playNotificationSound(); }
+    } catch (err) { alert("Error: " + err.message); }
+  };
+
+  const handleStatusChange = async (clientId, newStatus, currentAgent = null) => {
+    try {
+      if (db) {
+        const updateData = { status: newStatus };
+        if (newStatus === 'in-progress') updateData.agent = currentAgent;
+        if (newStatus === 'completed') updateData.completedTime = serverTimestamp();
+        await updateDoc(doc(db, "appointments", clientId), updateData);
+      } else setClients(clients.map(c => c.id === clientId ? { ...c, status: newStatus, agent: currentAgent || c.agent } : c));
+    } catch (err) { alert("Action failed: " + err.message); }
+  };
+
+  const handleDelete = async (clientId) => { if (!window.confirm("Remove this client?")) return; try { if (db) await deleteDoc(doc(db, "appointments", clientId)); else setClients(clients.filter(c => c.id !== clientId)); } catch (err) { alert("Delete failed"); } };
+  const handleAddAgent = async (name) => { if(db) await addDoc(collection(db, "agents"), { name }); else setAgents([...agents, { id: Math.random(), name }]); };
+  const handleDeleteAgent = async (id) => { if (!window.confirm("Remove this agent?")) return; if(db) await deleteDoc(doc(db, "agents", id)); else setAgents(agents.filter(a => a.id !== id)); };
+  const handleAgentLogin = (name, passcode) => { if (passcode !== AGENT_PASSCODE) { alert("Incorrect PIN."); return; } setAgentName(name); localStorage.setItem('lbfg_agent_name', name); setView('agent'); };
+  const handleAgentLogout = () => { if (window.confirm("Log out?")) { localStorage.removeItem('lbfg_agent_name'); setAgentName(''); setView('landing'); } };
+  const exportCRM = () => { const headers = ["Name", "Phone", "Email", "Service", "Check In", "Served By", "Status"]; const rows = clients.map(c => [ c.name, c.phone, c.email, c.service, c.checkInTime.toLocaleTimeString(), c.agent || 'N/A', c.status ]); const csvContent = "data:text/csv;charset=utf-8," + headers.join(",") + "\n" + rows.map(e => e.join(",")).join("\n"); const link = document.createElement("a"); link.setAttribute("href", encodeURI(csvContent)); link.setAttribute("download", `LBFG_Report_${new Date().toISOString().slice(0,10)}.csv`); document.body.appendChild(link); link.click(); };
+
+  if (view === 'kiosk') return <KioskView onCheckIn={handleCheckIn} onBack={() => setView('landing')} connected={isConnected} />;
+  if (view === 'tv') return <TVView clients={clients} onBack={() => setView('landing')} connected={isConnected} />;
+  if (view === 'agent-login') return <AgentLogin agents={agents} onLogin={handleAgentLogin} onBack={() => setView('landing')} connected={isConnected} />;
+  if (view === 'agent') return <AgentView clients={clients} agents={agents} agentName={agentName} onStatusChange={handleStatusChange} onDelete={handleDelete} onExport={exportCRM} onLogout={handleAgentLogout} onAddAgent={handleAddAgent} onDeleteAgent={handleDeleteAgent} connected={isConnected} />;
+  
+  return (
+    <div className="min-h-screen bg-slate-900 flex flex-col items-center justify-center p-4">
+      <div className="flex-grow flex flex-col items-center justify-center w-full">
+        <LogoDisplay size="h-32" />
+        <p className="text-slate-400 mb-10 text-lg uppercase tracking-widest font-bold">Select Device Mode</p>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-6 w-full max-w-4xl px-4">
+          <button onClick={() => setView('kiosk')} className="group bg-slate-800 hover:bg-amber-600 transition-all p-8 rounded-2xl border border-slate-700 hover:border-amber-500 text-center flex flex-col items-center shadow-lg hover:shadow-amber-500/20"><Tablet size={48} className="text-amber-500 group-hover:text-white mb-4" /><h2 className="text-2xl font-bold text-white">Client Kiosk</h2><p className="text-slate-400 text-sm mt-2">Check-in Station</p></button>
+          <button onClick={() => setView('tv')} className="group bg-slate-800 hover:bg-blue-600 transition-all p-8 rounded-2xl border border-slate-700 hover:border-blue-500 text-center flex flex-col items-center shadow-lg hover:shadow-blue-500/20"><Tv size={48} className="text-blue-500 group-hover:text-white mb-4" /><h2 className="text-2xl font-bold text-white">TV Display</h2><p className="text-slate-400 text-sm mt-2">Waiting Room</p></button>
+          <button onClick={() => agentName ? setView('agent') : setView('agent-login')} className="group bg-slate-800 hover:bg-emerald-600 transition-all p-8 rounded-2xl border border-slate-700 hover:border-emerald-500 text-center flex flex-col items-center shadow-lg hover:shadow-emerald-500/20"><Monitor size={48} className="text-emerald-500 group-hover:text-white mb-4" /><h2 className="text-2xl font-bold text-white">Agent Station</h2><p className="text-slate-400 text-sm mt-2">Manage Queue</p></button>
+        </div>
+      </div>
+      <AppFooter connected={isConnected} />
+    </div>
+  );
+}
+
+function AgentLogin({ agents, onLogin, onBack, connected }) {
+  const [name, setName] = useState('');
+  const [passcode, setPasscode] = useState('');
+  return (
+    <div className="min-h-screen bg-slate-100 flex flex-col items-center justify-center">
+      <div className="bg-white p-8 rounded-xl shadow-xl w-96 border-t-4 border-slate-900 text-center">
+        <LogoDisplay size="h-20" />
+        <h2 className="text-2xl font-bold text-slate-800 mb-4">Agent Access</h2>
+        <div className="space-y-4 text-left">
+          <div><label className="text-xs font-bold text-slate-500 uppercase">Agent Name</label>
+            {agents.length > 0 ? ( <select className="w-full p-3 border border-slate-300 rounded-lg bg-white" value={name} onChange={e => setName(e.target.value)}><option value="">-- Select Your Name --</option>{agents.map(a => <option key={a.id} value={a.name}>{a.name}</option>)}</select> ) : ( <input className="w-full p-3 border border-slate-300 rounded-lg" placeholder="e.g. TC Ross" value={name} onChange={(e) => setName(e.target.value)} autoFocus /> )}
+          </div>
+          <div><label className="text-xs font-bold text-slate-500 uppercase flex items-center gap-1"><Lock size={12}/> Security PIN</label><input type="password" className="w-full p-3 border border-slate-300 rounded-lg tracking-widest" placeholder="••••" value={passcode} onChange={(e) => setPasscode(e.target.value)} /></div>
+        </div>
+        <button disabled={!name || !passcode} onClick={() => onLogin(name, passcode)} className="w-full bg-slate-900 text-white p-3 rounded-lg font-bold disabled:opacity-50 hover:bg-slate-800 transition-colors mt-6">Start Session</button>
+        <button onClick={onBack} className="w-full mt-4 text-slate-500 text-sm hover:text-slate-800">Back to Menu</button>
+      </div>
+      <AppFooter dark connected={connected} />
+    </div>
+  );
+}
+
+function KioskView({ onCheckIn, onBack, connected }) {
+  const [form, setForm] = useState({ name: '', phone: '', email: '', service: 'Tax Preparation' });
+  const [submitted, setSubmitted] = useState(false);
+  const [showAi, setShowAi] = useState(false);
+
+  const formatPhone = (v) => { const n = v.replace(/\D/g, ''); if (n.length <= 3) return n; if (n.length <= 6) return `(${n.slice(0, 3)}) ${n.slice(3)}`; return `(${n.slice(0, 3)}) ${n.slice(3, 6)}-${n.slice(6, 10)}`; };
+  const handleSubmit = (e) => { e.preventDefault(); onCheckIn(form); setSubmitted(true); setTimeout(() => { setSubmitted(false); setForm({ name: '', phone: '', email: '', service: 'Tax Preparation' }); }, 4000); };
+  const handleAiSelection = (service) => { setForm({ ...form, service }); setShowAi(false); };
+
+  if (submitted) return <div className="min-h-screen bg-emerald-600 flex flex-col items-center justify-center text-white p-8 text-center animate-in fade-in"><CheckCircle size={120} className="mb-6" /><h1 className="text-5xl font-bold mb-4">You are checked in!</h1><p className="text-2xl">Please take a seat.<br/>We will be with you shortly.</p><div className="fixed bottom-0 w-full p-4 opacity-50 text-xs">LBFG Que Secure System</div></div>;
+
+  return (
+    <div className="min-h-screen bg-slate-50 p-6 flex flex-col items-center justify-center">
+      {showAi && <AIHelpModal onClose={() => setShowAi(false)} onSelectService={handleAiSelection} />}
+      <div className="flex-grow flex flex-col items-center justify-center w-full max-w-lg">
+        <div className="w-full bg-white p-10 rounded-3xl shadow-2xl border-t-8 border-amber-500">
+          <div className="mb-8 text-center"><LogoDisplay size="h-24" /><h2 className="text-2xl font-bold text-slate-800">Client Check-In</h2></div>
+          <form onSubmit={handleSubmit} className="space-y-5">
+            <div><label className="block text-sm font-bold text-slate-700 mb-1">Full Name</label><input required className="w-full p-4 border-2 border-slate-200 rounded-xl focus:border-amber-500 focus:outline-none text-lg" placeholder="Enter name..." value={form.name} onChange={e => setForm({...form, name: e.target.value})} /></div>
+            <div className="grid grid-cols-2 gap-4">
+              <div><label className="block text-sm font-bold text-slate-700 mb-1">Phone</label><input required type="tel" className="w-full p-4 border-2 border-slate-200 rounded-xl focus:border-amber-500 focus:outline-none text-lg" placeholder="(555) 555-5555" value={form.phone} onChange={e => setForm({...form, phone: formatPhone(e.target.value)})} maxLength={14} /></div>
+               <div>
+                <label className="block text-sm font-bold text-slate-700 mb-1 flex justify-between">Service Desired</label>
+                <div className="relative">
+                  <select className="w-full p-4 border-2 border-slate-200 rounded-xl focus:border-amber-500 focus:outline-none text-lg bg-white appearance-none" value={form.service} onChange={e => setForm({...form, service: e.target.value})}>
+                    {SERVICE_OPTIONS.map(s => <option key={s}>{s}</option>)}
+                  </select>
+                  <button type="button" onClick={() => setShowAi(true)} className="absolute right-2 top-2 bottom-2 bg-amber-100 text-amber-700 px-3 rounded-lg text-xs font-bold hover:bg-amber-200 flex items-center gap-1 transition-colors"><Sparkles size={12}/> Help me choose</button>
+                </div>
+              </div>
+            </div>
+            <div><label className="block text-sm font-bold text-slate-700 mb-1">Email (Optional)</label><input type="email" className="w-full p-4 border-2 border-slate-200 rounded-xl focus:border-amber-500 focus:outline-none text-lg" placeholder="email@example.com" value={form.email} onChange={e => setForm({...form, email: e.target.value})} /></div>
+            <button type="submit" className="w-full bg-slate-900 text-white p-5 rounded-xl font-bold text-xl hover:bg-slate-800 transition-colors flex items-center justify-center gap-2 shadow-lg">Check In <ArrowRight /></button>
+          </form>
+          <button onClick={onBack} className="mt-6 text-slate-400 text-sm w-full text-center hover:text-slate-600">Admin Menu</button>
+        </div>
+      </div>
+      <AppFooter dark connected={connected} />
+    </div>
+  );
+}
+
+function TVView({ clients, onBack, connected }) {
+  const waiting = clients.filter(c => c.status === 'waiting');
+  const serving = clients.filter(c => c.status === 'in-progress');
+  const maskName = (n) => { const p = n.split(' '); return p.length > 1 ? `${p[0]} ${p[p.length-1].charAt(0)}.` : n; };
+  const getTimeWaiting = (d) => { const m = Math.floor((new Date() - d) / 60000); return m < 1 ? "Just now" : `${m} min`; };
+
+  return (
+    <div className="min-h-screen bg-slate-900 text-white p-8 flex gap-8 font-sans overflow-hidden">
+      <div className="w-1/4 bg-slate-800 rounded-3xl p-8 flex flex-col items-center text-center shadow-2xl border border-slate-700 relative">
+        <div className="mb-6 w-full flex items-center justify-center"><LogoDisplay size="h-32" /></div>
+        <div className="w-full bg-emerald-900/50 border border-emerald-500/30 rounded-2xl p-6 mb-auto">
+          <h3 className="text-emerald-400 font-bold uppercase text-sm mb-4 flex items-center justify-center gap-2"><Users size={16}/> Now Serving</h3>
+          {serving.length === 0 ? <p className="text-slate-500 italic">All agents available</p> : serving.map(c => (
+            <div key={c.id} className="text-2xl font-bold animate-in fade-in zoom-in duration-500 mb-4">
+              {maskName(c.name)}<div className="text-xs text-emerald-300 font-normal mt-1">With {c.agent}</div>
+            </div>
+          ))}
+        </div>
+        <div className="mt-8 w-full border-t border-slate-700 pt-4 text-xs text-slate-500"><div className="flex justify-center items-center gap-1 mb-1"><ShieldCheck size={10} /><span>LBFG Que Secure</span></div>© 2025 LegacyBridge</div>
+        <button onClick={onBack} className="absolute top-2 left-2 text-slate-700 text-[10px] hover:text-slate-500">Exit</button>
+      </div>
+      <div className="w-3/4 bg-slate-800/50 rounded-3xl p-8 border border-slate-700 flex flex-col">
+        <h2 className="text-3xl font-bold mb-8 flex items-center gap-3"><Clock className="text-amber-500" /> Waiting Queue</h2>
+        <div className="space-y-4 flex-grow overflow-y-auto pr-2">
+          {waiting.length === 0 ? <div className="flex flex-col items-center justify-center h-full text-slate-500 text-2xl opacity-50"><div className="mb-4 text-6xl">☕</div>No clients currently waiting.</div> : waiting.map((c, i) => (
+            <div key={c.id} className="bg-white text-slate-900 rounded-xl p-6 flex justify-between items-center shadow-lg hover:scale-[1.01]">
+              <div className="flex items-center gap-6"><div className="bg-slate-200 h-12 w-12 rounded-full flex items-center justify-center font-bold text-xl text-slate-600">{i + 1}</div><div><h3 className="text-3xl font-bold">{maskName(c.name)}</h3><p className="text-slate-500 text-lg">{c.service === 'Document Pickup' ? 'Document Pickup' : c.service}</p></div></div>
+              <div className="text-right"><div className="text-2xl font-bold text-amber-600">{getTimeWaiting(c.checkInTime)}</div><p className="text-slate-400 text-sm">Wait Time</p></div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function AgentView({ clients, agents, agentName, onStatusChange, onDelete, onExport, onLogout, onAddAgent, onDeleteAgent, connected }) {
+  const [showReport, setShowReport] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const waiting = clients.filter(c => c.status === 'waiting');
+  const myClients = clients.filter(c => c.status === 'in-progress' && c.agent === agentName);
+  
+  return (
+    <div className="min-h-screen bg-slate-100 p-6 flex flex-col">
+      {showReport && <DailyReportModal clients={clients} onClose={() => setShowReport(false)} onExport={onExport} />}
+      {showSettings && <SettingsModal agents={agents} onClose={() => setShowSettings(false)} onAddAgent={onAddAgent} onDeleteAgent={onDeleteAgent} />}
+      
+      <header className="flex justify-between items-center bg-white p-4 rounded-xl shadow-sm mb-6 border-l-4 border-amber-500">
+        <div className="flex items-center gap-4"><div className="scale-75 origin-left"><LogoDisplay size="h-12" /></div><div className="h-8 w-px bg-slate-200"></div><div><h1 className="text-xl font-bold text-slate-800 font-mono tracking-tight">Agent Dashboard</h1><p className="text-slate-500 text-xs">Logged in: <span className="font-bold text-slate-900">{agentName}</span></p></div></div>
+        <div className="flex gap-3">
+          <button onClick={() => setShowSettings(true)} className="flex items-center gap-2 bg-slate-700 text-white px-4 py-2 rounded-lg font-bold hover:bg-slate-800 transition-colors"><Settings size={18} /> Team</button>
+          <button onClick={() => setShowReport(true)} className="flex items-center gap-2 bg-emerald-600 text-white px-4 py-2 rounded-lg font-bold hover:bg-emerald-700 transition-colors"><FileText size={18} /> Report</button>
+          <div className="w-px h-10 bg-slate-200 mx-1"></div>
+          <button onClick={onLogout} className="flex items-center gap-2 bg-slate-800 hover:bg-slate-900 text-white px-4 py-2 rounded-lg font-bold transition-colors"><LogOut size={18} /> Logout</button>
+        </div>
+      </header>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 flex-grow">
+        <div className="bg-white p-6 rounded-xl shadow-sm flex flex-col">
+          <h2 className="text-xl font-bold text-slate-700 mb-4 flex items-center gap-2"><Users className="text-amber-500"/> Waiting Room ({waiting.length})</h2>
+          <div className="space-y-3 flex-grow overflow-y-auto">
+            {waiting.length === 0 && <p className="text-slate-400 italic text-center py-10">No one waiting.</p>}
+            {waiting.map(c => (
+              <div key={c.id} className="border border-slate-200 p-4 rounded-lg flex justify-between items-center hover:border-amber-300 transition-colors">
+                <div><h3 className="font-bold text-lg">{c.name}</h3><div className="flex gap-2 text-sm text-slate-500"><span className="bg-slate-100 px-2 py-0.5 rounded text-slate-700">{c.service}</span><span>• {Math.floor((new Date() - c.checkInTime) / 60000)} min wait</span></div></div>
+                <div className="flex gap-2"><button onClick={() => onStatusChange(c.id, 'in-progress', agentName)} className="bg-slate-900 text-white px-4 py-2 rounded-lg text-sm font-bold hover:bg-amber-600 transition-colors">Serve</button><button onClick={() => onDelete(c.id)} className="bg-red-100 text-red-600 p-2 rounded-lg hover:bg-red-200 transition-colors"><Trash2 size={16} /></button></div>
+              </div>
+            ))}
+          </div>
+        </div>
+        <div className="bg-white p-6 rounded-xl shadow-sm border border-emerald-100 flex flex-col">
+          <h2 className="text-xl font-bold text-slate-700 mb-4 flex items-center gap-2"><Monitor className="text-emerald-500"/> My Active Desk ({myClients.length})</h2>
+          <div className="space-y-3 flex-grow overflow-y-auto">
+            {myClients.length === 0 && <p className="text-slate-400 italic text-center py-10">You are not serving anyone.</p>}
+            {myClients.map(c => (
+              <div key={c.id} className="bg-emerald-50 border border-emerald-200 p-4 rounded-lg flex justify-between items-center">
+                <div><h3 className="font-bold text-lg text-emerald-900">{c.name}</h3><p className="text-sm text-emerald-700">{c.service}</p></div>
+                <button onClick={() => onStatusChange(c.id, 'completed')} className="bg-emerald-600 text-white px-4 py-2 rounded-lg text-sm font-bold hover:bg-emerald-700 transition-colors flex items-center gap-2"><CheckCircle size={16} /> Complete</button>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+      <div className="mt-6 border-t pt-4"><AppFooter dark connected={connected} /></div>
+    </div>
+  );
+}
